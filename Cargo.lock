@@ -102,7 +102,6 @@ dependencies = [
 name = "beadie-core"
 version = "0.4.0"
 dependencies = [
- "crossbeam-channel",
  "crossbeam-epoch",
  "log",
 ]

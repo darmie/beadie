@@ -2,7 +2,7 @@
 //
 // A dedicated OS thread drains a bounded work queue, calling user-supplied
 // compile closures and installing results into beads — entirely off the
-// interpreter thread.
+// interpreter thread. The queue hands out the hottest bead first (see queue.rs).
 //
 // ## Single-shot vs batched
 //
@@ -16,13 +16,19 @@
 // The single-shot path remains the default and is unchanged. Construct
 // with [`Broker::with_batching`] to opt in.
 
-use std::{sync::Arc, thread};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+};
 
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use log::{debug, info, warn};
 
 use crate::bead::Bead;
 use crate::osr::OsrEntry;
+use crate::queue::{JobQueue, PushError};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public type aliases
@@ -112,9 +118,19 @@ enum Job {
     WithOsr(OsrCompileFn),
 }
 
-enum Message {
-    Compile { bead: Arc<Bead>, job: Job },
-    Shutdown,
+/// Closes the queue when the last worker stops, so a submit to a broker with no workers is
+/// refused instead of queued for nothing.
+struct WorkerGuard {
+    queue: Arc<JobQueue<Job>>,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if self.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.queue.close();
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -123,15 +139,21 @@ enum Message {
 
 /// Background compilation broker.
 ///
-/// Owns a dedicated OS thread (`beadie-broker`) and a bounded channel.
+/// Owns a dedicated OS thread (`beadie-broker`) and a bounded queue.
 /// The interpreter submits hot beads via [`Broker::submit`]; the worker
 /// compiles them and installs results without blocking the interpreter.
 ///
+/// ## Order
+/// A free worker takes the queued bead with the most invocations at that moment, not the
+/// one submitted first; beads with equal counts go in submission order. A function keeps
+/// being called while it waits, so the count is read when the worker picks, not when the
+/// job was queued.
+///
 /// ## Drop behaviour
-/// Dropping the broker sends a shutdown signal to every worker and joins
-/// them — all in-flight jobs complete before the broker is fully torn down.
+/// Dropping the broker closes the queue and joins every worker — the jobs already queued and
+/// the ones in flight complete before the broker is fully torn down.
 pub struct Broker {
-    sender: Sender<Message>,
+    queue: Arc<JobQueue<Job>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -162,10 +184,15 @@ impl Broker {
     /// whole of each. The first worker is `beadie-broker`, the rest
     /// `beadie-broker-N`. `workers` is clamped to at least one.
     pub fn with_workers(capacity: usize, workers: usize) -> Self {
-        let (tx, rx) = bounded::<Message>(capacity);
-        let workers = (0..workers.max(1))
+        let queue = Arc::new(JobQueue::new(capacity));
+        let count = workers.max(1);
+        let live = Arc::new(AtomicUsize::new(count));
+        let workers = (0..count)
             .map(|i| {
-                let rx = rx.clone();
+                let guard = WorkerGuard {
+                    queue: Arc::clone(&queue),
+                    live: Arc::clone(&live),
+                };
                 let name = if i == 0 {
                     "beadie-broker".to_owned()
                 } else {
@@ -173,15 +200,12 @@ impl Broker {
                 };
                 thread::Builder::new()
                     .name(name)
-                    .spawn(move || Self::run_worker(rx, None))
+                    .spawn(move || Self::run_worker(guard, None))
                     .expect("beadie: failed to spawn broker thread")
             })
             .collect();
 
-        Self {
-            sender: tx,
-            workers,
-        }
+        Self { queue, workers }
     }
 
     /// Spawn a broker that drains up to `batch_limit` jobs without blocking,
@@ -203,57 +227,54 @@ impl Broker {
     /// for the flush.
     pub fn with_batching(capacity: usize, batch_limit: usize, flush: FlushFn) -> Self {
         assert!(batch_limit >= 1, "batch_limit must be >= 1");
-        let (tx, rx) = bounded::<Message>(capacity);
+        let queue = Arc::new(JobQueue::new(capacity));
+        let guard = WorkerGuard {
+            queue: Arc::clone(&queue),
+            live: Arc::new(AtomicUsize::new(1)),
+        };
 
         let cfg = BatchConfig { batch_limit, flush };
         let worker = thread::Builder::new()
             .name("beadie-broker-batched".to_owned())
-            .spawn(move || Self::run_worker(rx, Some(cfg)))
+            .spawn(move || Self::run_worker(guard, Some(cfg)))
             .expect("beadie: failed to spawn broker thread");
 
         Self {
-            sender: tx,
+            queue,
             workers: vec![worker],
         }
     }
 
     // ── Worker loop ───────────────────────────────────────────────────────────
 
-    fn run_worker(rx: Receiver<Message>, batch: Option<BatchConfig>) {
+    fn run_worker(guard: WorkerGuard, batch: Option<BatchConfig>) {
         debug!("broker thread started (batched={})", batch.is_some());
+        let queue = Arc::clone(&guard.queue);
         let mut pending: Vec<(Arc<Bead>, ResolverFn)> = Vec::new();
 
         loop {
-            // Block on the first message of a cycle; any subsequent messages
-            // are absorbed non-blockingly until `batch_limit` is reached.
-            let first = match rx.recv() {
-                Ok(Message::Shutdown) => {
-                    debug!("broker thread shutting down");
-                    break;
-                }
-                Ok(Message::Compile { bead, job }) => (bead, job),
-                Err(_) => break, // channel closed
+            // Block on the first job of a cycle; any subsequent jobs are
+            // absorbed non-blockingly until `batch_limit` is reached. A closed
+            // queue still hands out what it holds, so a broker dropped right
+            // after a submit compiles the job before it stops.
+            let Some((bead, job)) = queue.pop() else {
+                debug!("broker thread shutting down");
+                break;
             };
 
             let mut drained = 0usize;
             let limit = batch.as_ref().map_or(1, |b| b.batch_limit);
-            Self::process(first.0, first.1, &mut pending);
+            Self::process(bead, job, &mut pending);
             drained += 1;
 
-            // Absorb additional ready messages without blocking.
+            // Absorb additional ready jobs without blocking.
             while drained < limit {
-                match rx.try_recv() {
-                    Ok(Message::Shutdown) => {
-                        // Drain everything before shutting down — important
-                        // for tests that submit then immediately drop.
-                        Self::flush_pending(batch.as_ref(), &mut pending);
-                        return;
-                    }
-                    Ok(Message::Compile { bead, job }) => {
+                match queue.try_pop() {
+                    Some((bead, job)) => {
                         Self::process(bead, job, &mut pending);
                         drained += 1;
                     }
-                    Err(_) => break,
+                    None => break,
                 }
             }
 
@@ -409,19 +430,14 @@ impl Broker {
             return SubmitResult::AlreadyQueued;
         }
 
-        let msg = Message::Compile {
-            bead: Arc::clone(&bead),
-            job,
-        };
-
-        match self.sender.try_send(msg) {
+        match self.queue.push(Arc::clone(&bead), job) {
             Ok(()) => SubmitResult::Accepted,
-            Err(TrySendError::Full(_)) => {
+            Err(PushError::Full) => {
                 bead.revert_queued();
                 warn!("bead {:p}: broker queue full, reverted", &*bead);
                 SubmitResult::QueueFull
             }
-            Err(TrySendError::Disconnected(_)) => {
+            Err(PushError::Closed) => {
                 bead.revert_queued();
                 warn!("bead {:p}: broker shut down, reverted", &*bead);
                 SubmitResult::BrokerShutDown
@@ -438,11 +454,8 @@ impl Default for Broker {
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        // One signal per worker, best effort; ignore send errors (already
-        // shut down). A worker stops at the first signal it receives.
-        for _ in 0..self.workers.len() {
-            let _ = self.sender.send(Message::Shutdown);
-        }
+        // Workers drain what is queued, then stop.
+        self.queue.close();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }

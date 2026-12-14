@@ -43,6 +43,7 @@ mod chain;
 mod deopt;
 mod osr;
 mod policy;
+mod queue;
 mod swap;
 
 pub use bead::{Bead, BeadState, CoreHandle};
@@ -611,6 +612,65 @@ mod tests {
         // Drop joins every worker; a hang here means a worker missed its
         // shutdown signal.
         drop(broker);
+    }
+
+    /// With every worker busy, the queued beads are taken hottest first, and a job that was
+    /// still queued when the broker is dropped still runs.
+    #[test]
+    fn broker_takes_the_hottest_queued_bead_first() {
+        use std::sync::{atomic::AtomicUsize, Mutex};
+        let broker = Broker::with_capacity(16);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        let blocker = Bead::new(null_core(), None);
+        {
+            let (order, started, release, done) = (
+                Arc::clone(&order),
+                Arc::clone(&started),
+                Arc::clone(&release),
+                Arc::clone(&done),
+            );
+            broker.submit(Arc::clone(&blocker), move |_| {
+                started.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                order.lock().unwrap().push("blocker");
+                done.fetch_add(1, Ordering::SeqCst);
+                0x1 as *mut ()
+            });
+        }
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let beads: Vec<(&'static str, Arc<Bead>)> = [("cold", 10), ("hot", 900), ("warm", 50)]
+            .into_iter()
+            .map(|(name, calls)| {
+                let bead = Bead::new(null_core(), None);
+                for _ in 0..calls {
+                    bead.tick();
+                }
+                (name, bead)
+            })
+            .collect();
+        for (name, bead) in &beads {
+            let (order, done, name) = (Arc::clone(&order), Arc::clone(&done), *name);
+            let result = broker.submit(Arc::clone(bead), move |_| {
+                order.lock().unwrap().push(name);
+                done.fetch_add(1, Ordering::SeqCst);
+                0x1 as *mut ()
+            });
+            assert_eq!(result, SubmitResult::Accepted);
+        }
+        release.store(true, Ordering::SeqCst);
+        // Dropping joins the worker after it has drained the queue.
+        drop(broker);
+        assert_eq!(done.load(Ordering::SeqCst), 4);
+        assert_eq!(*order.lock().unwrap(), ["blocker", "hot", "warm", "cold"]);
     }
 
     #[test]
