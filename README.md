@@ -247,7 +247,7 @@ b.prune();
 | `Beadie<P>` | Orchestrator. Owns the bead chain and broker thread |
 | `Bead` | Atomic state machine representing a single function |
 | `Chain` | Thread-safe linked list of beads |
-| `Broker` | Background compilation queue, drained by one or more worker threads |
+| `Broker` | Background compilation queue, drained by one or more worker threads. A free worker takes the queued bead with the most invocations. |
 
 ### Policies
 
